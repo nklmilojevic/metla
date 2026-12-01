@@ -1,7 +1,9 @@
 # metla
 
 metla finds the git worktrees that you do not need now, and removes them. It
-also frees the disk space that Rust builds use.
+also sweeps stale build artifacts and developer caches (Rust, Swift, Xcode,
+Node, Zig, Python, kache, Go, Homebrew, Nix, simulators, and npm), on demand or
+periodically via `launchd` / `systemd`.
 
 metla examines all the repositories in your code directories. It gives each
 worktree a verdict, and it shows the reasons for that verdict. metla does not
@@ -44,7 +46,14 @@ Home Manager:
   imports = [ inputs.metla.homeManagerModules.default ];
   programs.metla = {
     enable = true;
-    settings.roots = [ "~/dev" ];
+    settings = {
+      roots = [ "~/dev" ];
+      sweep.low_disk_gb = 40;
+    };
+    schedule = {
+      enable = true;     # hourly launchd agent on macOS, systemd timer on Linux
+      interval = 3600;
+    };
   };
 }
 ```
@@ -58,8 +67,9 @@ go install github.com/nklmilojevic/metla/cmd/metla@latest
 Each [GitHub Release](https://github.com/nklmilojevic/metla/releases) has
 binaries for Linux and macOS.
 
-metla needs `git`. The `--prs` option also needs `gh`. The `clean` command
-needs `cargo`.
+metla needs `git`. The `--prs` option also needs `gh`. System cleaners invoke
+their respective tool (`cargo`, `kache`, `go`, `brew`, `nix-collect-garbage`,
+`xcrun`, `npm`) only when it is installed on `PATH`.
 
 ## Usage
 
@@ -72,8 +82,12 @@ metla remove --verdict safe -n      # show what metla removes, change nothing
 metla remove --verdict safe --older-than 14d --yes
 metla remove ~/dev/app-feature      # remove one worktree
 metla prune                         # remove the records of deleted worktrees
-metla clean -n                      # show the Rust target directories that metla cleans
-metla clean --older-than 30d --min-size 500
+metla clean -n                      # show project build artifacts that metla cleans
+metla clean --all --older-than 7d -n # include global developer caches too
+metla clean --only cargo,swift,kache,go --yes
+metla sweep -n                      # preview one periodic housekeeping pass
+metla schedule install --every 1h   # install hourly launchd agent / systemd timer
+metla schedule status               # check schedule state and last sweep summary
 metla tui                           # select worktrees in a list, then remove them
 metla config show                   # show the configuration with all defaults
 ```
@@ -149,16 +163,57 @@ repository, `git worktree list` gives all the worktrees, in all locations. Thus
 metla also finds worktrees in `~/.cache`, in `/tmp`, and in
 `<repo>/.claude/worktrees`.
 
-## Rust target directories
+## Build artifacts and developer caches
 
-`metla clean` finds Rust projects in all the worktrees, main worktrees
-included. It runs `cargo clean` in each project. metla touches only the
-`target` directories that have the `CACHEDIR.TAG` file from cargo.
+`metla clean` finds rebuildable project build directories across all worktrees
+and configured roots:
 
-`cargo clean` runs with `--offline`, and rustup does not install a toolchain.
-metla does not clean a project that has a build or another process in it. Use
-`--force` to clean it. rust-analyzer does not count as a process in the
-project.
+- `cargo` — `target/` next to `Cargo.toml` (via `cargo clean --offline`) and
+  standalone `CARGO_TARGET_DIR` directories, including hidden `.target-*`
+  directories, verified by Cargo's `CACHEDIR.TAG`.
+- `swift` — SwiftPM `.build` and `.build-*` directories next to `Package.swift`.
+- `xcode` — project-local Xcode DerivedData (`build/`, `DerivedData/`) verified
+  by Xcode markers (`Intermediates.noindex`, `ModuleCache.noindex`, `info.plist`).
+- `node` — JS/TS framework caches (`.next`, `.nuxt`, `.svelte-kit`, `.turbo`,
+  `.parcel-cache`, `.astro`, `.vite`, `node_modules/.cache`). Never removes
+  `node_modules` itself.
+- `zig` — `.zig-cache` / `zig-cache` next to `build.zig`.
+- `python` — `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`.
+
+With `--all` (`-a`) or `--system`, `metla clean` also covers global caches:
+
+- `xcode-derived` — per-project entries in `~/Library/Developer/Xcode/DerivedData` (macOS).
+- `simulator` — superseded duplicate simulator runtimes and unavailable devices (macOS).
+- `kache` — `kache` compiler cache (`kache gc --max-age` when `--older-than` is set, else `kache clean --cache`).
+- `go` — Go build cache (`go clean -cache`).
+- `homebrew` — Homebrew downloads (`brew cleanup --prune=... -s`).
+- `nix` — unreferenced Nix store paths and old user profiles (`nix-collect-garbage`, never `sudo`).
+- `npm` — npm cache (`npm cache clean --force`).
+
+Use `--only` and `--skip` to filter kinds. metla skips any project or build
+directory with an active process, build-tool command line reference, or file
+lock (`.cargo-lock`, SwiftPM `.lock`) unless `--force` is given. Language
+servers (`rust-analyzer`, `sourcekit-lsp`, `gopls`, `clangd`, etc.) do not
+count as busy.
+
+## Periodic sweeps (`launchd` / `systemd`)
+
+`metla sweep` runs a single safe housekeeping pass built for hourly background
+schedules:
+
+- Acquires a non-blocking lock (`sweep.lock`) so overlapping runs exit cleanly.
+- Runs `git worktree prune` (and optionally removes old `safe` worktrees when
+  `sweep.remove_safe = true`).
+- Cleans idle project build artifacts older than `sweep.artifact_age` (default `24h`).
+- Cleans global developer caches at most once per `sweep.system_cooldown`
+  (default `24h`) using `sweep.system_age` (default `7d`) so hot caches stay warm.
+- If free disk space drops below `sweep.low_disk_gb` (default `40` GB), enters
+  disk-pressure mode: bypasses the system cooldown and tightens idle ages
+  (`pressure_artifact_age = "1h"`, `pressure_system_age = "24h"`).
+
+Install it declaratively with Home Manager (`programs.metla.schedule.enable = true`),
+or directly with `metla schedule install --every 1h` (writes a background,
+low-I/O-priority `launchd` LaunchAgent on macOS or `systemd` user timer on Linux).
 
 ## Configuration
 
@@ -174,6 +229,26 @@ protect_branches = ["main", "master", "develop", "trunk"]
 ignore_dirty = ["go.sum", "flake.lock"]  # replaces the list of lock files
 prs = false
 patch_limit = 2000                     # the maximum commits for the squash and rebase check
+
+[clean]
+system = false                         # include global caches in `metla clean` by default
+kinds = []                             # optional allowlist of clean kinds
+skip_kinds = []                        # kinds to skip in clean and sweep
+min_size_mb = 1
+
+[sweep]
+prune = true                           # run `git worktree prune` on each sweep
+remove_safe = false                    # opt-in: remove safe worktrees older than worktree_age
+delete_branch = false                  # also delete proven-merged branches when remove_safe = true
+worktree_age = "7d"
+artifact_age = "24h"
+min_size_mb = 50
+system = true
+system_cooldown = "24h"
+system_age = "7d"
+low_disk_gb = 40                       # below this free space, tighten ages & bypass cooldown
+pressure_artifact_age = "1h"
+pressure_system_age = "24h"
 ```
 
 ## Shell completion

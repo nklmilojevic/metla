@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -164,20 +163,7 @@ func validVerdict(v scan.Verdict) bool {
 
 // parseAge accepts Go durations plus a d (day) and w (week) suffix.
 func parseAge(s string) (time.Duration, error) {
-	for suffix, unit := range map[string]time.Duration{"d": 24 * time.Hour, "w": 7 * 24 * time.Hour} {
-		if n, ok := strings.CutSuffix(s, suffix); ok {
-			v, err := strconv.Atoi(n)
-			if err != nil || v < 0 {
-				return 0, fmt.Errorf("bad age %q", s)
-			}
-			return time.Duration(v) * unit, nil
-		}
-	}
-	d, err := time.ParseDuration(s)
-	if err != nil || d < 0 {
-		return 0, fmt.Errorf("bad age %q", s)
-	}
-	return d, nil
+	return config.ParseAge(s)
 }
 
 // Execute runs the root command.
@@ -224,7 +210,10 @@ unsafe ones only with --force. keep is never removed.`,
 	root.SetErr(a.stderr)
 	root.SetIn(a.stdin)
 	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error { return &ExitError{Code: ExitUsage, Err: err} })
-	root.AddCommand(newScanCmd(a), newRemoveCmd(a), newPruneCmd(a), newTUICmd(a), newCleanCmd(a), newConfigCmd(a))
+	root.AddCommand(
+		newScanCmd(a), newRemoveCmd(a), newPruneCmd(a), newTUICmd(a),
+		newCleanCmd(a), newSweepCmd(a), newScheduleCmd(a), newConfigCmd(a),
+	)
 	return root
 }
 

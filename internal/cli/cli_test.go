@@ -240,7 +240,7 @@ func TestClean(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	if r := run(t, false, "", "clean"); !strings.Contains(r.out, "No Rust target directories") {
+	if r := run(t, false, "", "clean"); !strings.Contains(r.out, "No build artifacts or caches to clean") {
 		t.Errorf("tiny targets are below the 1 MB default: %s", r.out)
 	}
 	if r := run(t, false, "", "clean", "--min-size", "0"); r.code != ExitRefused {
@@ -253,5 +253,83 @@ func TestClean(t *testing.T) {
 	r = run(t, false, "", "clean", "--min-size", "0", "--yes")
 	if r.code != ExitOK || strings.Count(r.out, "cleaned") != 2 || exists(filepath.Join(app.Dir, "target")) {
 		t.Errorf("clean: exit %d\n%s%s", r.code, r.out, r.err)
+	}
+}
+
+func TestCleanKindsAndStandalone(t *testing.T) {
+	root, app := setup(t)
+	tag := "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n"
+
+	// Standalone hidden Cargo target dir + Swift .build-check.
+	standalone := filepath.Join(root, "org", "app-wt", ".target-stack1")
+	if err := os.MkdirAll(standalone, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(standalone, "CACHEDIR.TAG"), []byte(tag), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app.Dir, "Package.swift"), []byte("// swift\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	swiftBuild := filepath.Join(app.Dir, ".build-check")
+	if err := os.MkdirAll(swiftBuild, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(swiftBuild, "build.db"), []byte("db"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if r := run(t, false, "", "clean", "--only", "bogus"); r.code != ExitUsage {
+		t.Errorf("bogus kind: exit %d, %s", r.code, r.err)
+	}
+	r := run(t, false, "", "clean", "--only", "swift", "--min-size", "0", "--yes")
+	if r.code != ExitOK || exists(swiftBuild) || !exists(standalone) {
+		t.Errorf("--only swift: exit %d, swiftExists=%v standaloneExists=%v\n%s%s",
+			r.code, exists(swiftBuild), exists(standalone), r.out, r.err)
+	}
+	r = run(t, false, "", "clean", "--only", "cargo", "--min-size", "0", "--yes")
+	if r.code != ExitOK || exists(standalone) {
+		t.Errorf("--only cargo standalone: exit %d, standaloneExists=%v\n%s%s",
+			r.code, exists(standalone), r.out, r.err)
+	}
+}
+
+func TestSweepCLI(t *testing.T) {
+	root, _ := setup(t)
+	stateDir := t.TempDir()
+	t.Setenv("METLA_STATE_DIR", stateDir)
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[sweep]\nsystem = false\nmin_size_mb = 0\nartifact_age = \"0s\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("METLA_CONFIG", cfgPath)
+
+	if r := run(t, false, "", "sweep"); r.code != ExitRefused {
+		t.Errorf("sweep without --yes off tty: exit %d, %s", r.code, r.err)
+	}
+	r := run(t, false, "", "sweep", "--dry-run", "--json")
+	if r.code != ExitOK || !strings.Contains(r.out, `"dry_run": true`) {
+		t.Errorf("sweep dry-run json: exit %d\n%s%s", r.code, r.out, r.err)
+	}
+	r = run(t, false, "", "sweep", "--yes", root)
+	if r.code != ExitOK || !strings.Contains(r.out, "pruned=1") {
+		t.Errorf("sweep --yes: exit %d\n%s%s", r.code, r.out, r.err)
+	}
+}
+
+func TestScheduleCLI(t *testing.T) {
+	setup(t)
+	r := run(t, false, "", "schedule", "print", "--every", "1h")
+	if r.code != ExitOK || !strings.Contains(r.out, "3600") {
+		t.Errorf("schedule print: exit %d\n%s%s", r.code, r.out, r.err)
+	}
+	if r := run(t, false, "", "schedule", "print", "--every", "1m"); r.code != ExitUsage {
+		t.Errorf("schedule interval < 5m: exit %d, %s", r.code, r.err)
+	}
+	r = run(t, false, "", "__complete", "clean", "--only", "")
+	for _, want := range []string{"cargo\t", "swift\t", "kache\t", "simulator\t"} {
+		if !strings.Contains(r.out, want) {
+			t.Errorf("clean --only completion lacks %q:\n%s", want, r.out)
+		}
 	}
 }

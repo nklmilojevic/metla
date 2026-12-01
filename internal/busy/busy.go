@@ -23,9 +23,26 @@ var shells = map[string]bool{
 	"login": true,
 }
 
-// Table maps working directories to the processes in them.
+// buildTools are processes whose command-line arguments can reference an
+// out-of-tree build directory (for example CARGO_TARGET_DIR or xcodebuild
+// -derivedDataPath) while their cwd is elsewhere.
+var buildTools = map[string]bool{
+	"cargo": true, "rustc": true, "rustdoc": true, "cc": true, "c++": true,
+	"clang": true, "clang++": true, "ld": true, "lld": true,
+	"swift": true, "swift-build": true, "swift-frontend": true, "swiftc": true,
+	"xcodebuild": true, "go": true, "zig": true, "kache": true,
+	"nix": true, "nix-build": true, "node": true, "esbuild": true, "turbo": true,
+}
+
+// Table maps working directories and active build arguments to processes.
 type Table struct {
-	cwds map[string][]scan.Proc
+	cwds       map[string][]scan.Proc
+	buildProcs []buildProc
+}
+
+type buildProc struct {
+	proc scan.Proc
+	args string
 }
 
 // Snapshot reads the process table once. It returns an empty table when
@@ -37,7 +54,10 @@ func Snapshot() *Table {
 	} else {
 		procs = fromLsof()
 	}
-	return build(procs, ancestors(os.Getpid()))
+	skip := ancestors(os.Getpid())
+	t := build(procs, skip)
+	t.buildProcs = filterBuildProcs(fromPS(), skip)
+	return t
 }
 
 type proc struct {
@@ -59,6 +79,9 @@ func build(procs []proc, skip map[int]bool) *Table {
 
 // In returns the processes whose working directory is path or below it.
 func (t *Table) In(path string) []scan.Proc {
+	if t == nil {
+		return nil
+	}
 	if r, err := filepath.EvalSymlinks(path); err == nil {
 		path = r
 	}
@@ -70,6 +93,124 @@ func (t *Table) In(path string) []scan.Proc {
 		}
 	}
 	return out
+}
+
+// Using returns processes working inside path (via In) plus any active build
+// tool whose command line references path (for example an out-of-tree
+// CARGO_TARGET_DIR or xcodebuild -derivedDataPath).
+func (t *Table) Using(path string) []scan.Proc {
+	if t == nil {
+		return nil
+	}
+	out := t.In(path)
+	seen := make(map[int]bool, len(out))
+	for _, p := range out {
+		seen[p.PID] = true
+	}
+	resolved := path
+	if r, err := filepath.EvalSymlinks(path); err == nil {
+		resolved = r
+	}
+	for _, bp := range t.buildProcs {
+		if seen[bp.proc.PID] {
+			continue
+		}
+		if argsMentionPath(bp.args, path) || (resolved != path && argsMentionPath(bp.args, resolved)) {
+			seen[bp.proc.PID] = true
+			out = append(out, bp.proc)
+		}
+	}
+	return out
+}
+
+func fromPS() []buildProc {
+	out, err := exec.Command("ps", "-eo", "pid=,args=").Output()
+	if err != nil && len(out) == 0 {
+		return nil
+	}
+	return parsePS(out)
+}
+
+func parsePS(out []byte) []buildProc {
+	var res []buildProc
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		pidStr, args, ok := cutField(line)
+		if !ok {
+			continue
+		}
+		pid, err := strconv.Atoi(pidStr)
+		if err != nil || pid <= 0 {
+			continue
+		}
+		exe, _, _ := cutField(args)
+		base := filepath.Base(exe)
+		res = append(res, buildProc{
+			proc: scan.Proc{PID: pid, Command: base},
+			args: args,
+		})
+	}
+	return res
+}
+
+func filterBuildProcs(in []buildProc, skip map[int]bool) []buildProc {
+	var out []buildProc
+	for _, bp := range in {
+		if skip[bp.proc.PID] || !buildTools[bp.proc.Command] {
+			continue
+		}
+		out = append(out, bp)
+	}
+	return out
+}
+
+func cutField(s string) (field, rest string, ok bool) {
+	s = strings.TrimLeft(s, " \t")
+	if s == "" {
+		return "", "", false
+	}
+	i := strings.IndexAny(s, " \t")
+	if i < 0 {
+		return s, "", false
+	}
+	return s[:i], strings.TrimLeft(s[i:], " \t"), true
+}
+
+// argsMentionPath checks whether args contains path at a plausible token/path
+// boundary so /w/app does not match /w/app-other.
+func argsMentionPath(args, path string) bool {
+	if path == "" || args == "" {
+		return false
+	}
+	path = filepath.Clean(path)
+	off := 0
+	for {
+		i := strings.Index(args[off:], path)
+		if i < 0 {
+			return false
+		}
+		start := off + i
+		end := start + len(path)
+		leftOK := start == 0 || isLeftBoundary(args[start-1])
+		rightOK := end == len(args) || isRightBoundary(args[end])
+		if leftOK && rightOK {
+			return true
+		}
+		off = start + 1
+	}
+}
+
+func isLeftBoundary(b byte) bool {
+	return b == ' ' || b == '\t' || b == '=' || b == ':' || b == '"' || b == '\''
+}
+
+func isRightBoundary(b byte) bool {
+	return b == ' ' || b == '\t' || b == '/' || b == ':' || b == '"' || b == '\'' || b == ','
 }
 
 // fromLsof reads every process's cwd with one lsof call. lsof -F prints

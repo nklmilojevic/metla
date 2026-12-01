@@ -72,12 +72,51 @@ func TestEnvRoots(t *testing.T) {
 	}
 }
 
+func TestCleanAndSweepConfig(t *testing.T) {
+	t.Setenv("HOME", "/home/u")
+	write(t, `
+[clean]
+system = true
+kinds = ["cargo", "swift", "kache"]
+skip_kinds = ["nix"]
+min_size_mb = 10
+
+[sweep]
+prune = false
+remove_safe = true
+delete_branch = true
+worktree_age = "3d"
+artifact_age = "6h"
+min_size_mb = 25
+system = false
+system_cooldown = "12h"
+system_age = "3d"
+low_disk_gb = 30
+pressure_artifact_age = "30m"
+pressure_system_age = "6h"
+`)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Clean.System || *c.Clean.MinSizeMB != 10 || !slices.Equal(c.Clean.Kinds, []string{"cargo", "swift", "kache"}) {
+		t.Errorf("clean config = %+v", c.Clean)
+	}
+	if *c.Sweep.Prune || !c.Sweep.RemoveSafe || *c.Sweep.System || *c.Sweep.LowDiskGB != 30 || c.Sweep.ArtifactAge != "6h" {
+		t.Errorf("sweep config = %+v", c.Sweep)
+	}
+}
+
 func TestErrors(t *testing.T) {
 	for content, want := range map[string]string{
-		`root = ["/a"]`:             `unknown key "root"`,
-		`max_depth = -1`:            "max_depth must not be negative",
-		`protect_branches = ["[x"]`: "bad glob",
-		`roots = "not a list"`:      "config.toml",
+		`root = ["/a"]`:                 `unknown key "root"`,
+		`max_depth = -1`:                "max_depth must not be negative",
+		`protect_branches = ["[x"]`:     "bad glob",
+		`roots = "not a list"`:          "config.toml",
+		"[clean]\nkinds = [\"bogus\"]":  `unknown kind "bogus"`,
+		"[clean]\nmin_size_mb = -5":     "clean.min_size_mb must not be negative",
+		"[sweep]\nartifact_age = \"x\"": "sweep.artifact_age",
+		"[sweep]\nlow_disk_gb = -1":     "sweep.low_disk_gb must not be negative",
 	} {
 		write(t, content)
 		if _, err := Load(); err == nil || !strings.Contains(err.Error(), want) {

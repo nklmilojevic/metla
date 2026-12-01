@@ -10,10 +10,35 @@ let
 
   cfg = config.programs.metla;
   toml = pkgs.formats.toml { };
+
+  homeDir = config.home.homeDirectory;
+  userName = config.home.username;
+  logDir = "${homeDir}/Library/Logs/metla";
+
+  defaultSchedulePath = [
+    "${homeDir}/.nix-profile/bin"
+    "/etc/profiles/per-user/${userName}/bin"
+    "/run/current-system/sw/bin"
+    "/nix/var/nix/profiles/default/bin"
+    "${homeDir}/.cargo/bin"
+    "${homeDir}/.local/bin"
+    "${homeDir}/go/bin"
+    "/opt/homebrew/bin"
+    "/opt/homebrew/sbin"
+    "/usr/local/bin"
+    "/usr/bin"
+    "/bin"
+    "/usr/sbin"
+    "/sbin"
+  ];
+
+  schedulePath = lib.concatStringsSep ":" (cfg.schedule.path ++ defaultSchedulePath);
+  sweepArgs = [ "${lib.getExe cfg.package}" "sweep" "--yes" ] ++ cfg.schedule.extraArgs;
+  cleanSettings = lib.filterAttrs (_: v: v != null) cfg.settings;
 in
 {
   options.programs.metla = {
-    enable = mkEnableOption "metla, a git worktree sweeper";
+    enable = mkEnableOption "metla, a git worktree and build-cache sweeper";
 
     package = mkOption {
       type = types.package;
@@ -53,17 +78,91 @@ in
       default = { };
       description = ''
         Written to `~/.config/metla/config.toml`; unset options keep metla's
-        defaults. Other keys (`skip`, `ignore_dirty`, `patch_limit`) pass
-        through as they are. `metla config show` prints the result.
+        defaults. Other keys (`skip`, `ignore_dirty`, `patch_limit`, `clean`,
+        `sweep`) pass through as they are. `metla config show` prints the result.
       '';
+    };
+
+    schedule = {
+      enable = mkEnableOption "periodic `metla sweep` via launchd (macOS) or systemd (Linux)";
+
+      interval = mkOption {
+        type = types.ints.positive;
+        default = 3600;
+        description = "Seconds between background sweeps (default: 3600 = hourly).";
+      };
+
+      runAtLoad = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Whether launchd runs a sweep immediately on login/load.";
+      };
+
+      extraArgs = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [ "--low-disk-gb" "50" ];
+        description = "Extra CLI arguments appended to `metla sweep --yes`.";
+      };
+
+      path = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Extra directories prepended to PATH in the scheduled environment.";
+      };
     };
   };
 
   config = mkIf cfg.enable {
     home.packages = [ cfg.package ];
 
-    xdg.configFile."metla/config.toml" = mkIf (lib.filterAttrs (_: v: v != null) cfg.settings != { }) {
-      source = toml.generate "metla-config.toml" (lib.filterAttrs (_: v: v != null) cfg.settings);
+    xdg.configFile."metla/config.toml" = mkIf (cleanSettings != { }) {
+      source = toml.generate "metla-config.toml" cleanSettings;
+    };
+
+    # launchd does not create the parent directory of StandardOutPath.
+    home.activation.metlaLogDir = mkIf (cfg.schedule.enable && pkgs.stdenv.isDarwin) (
+      lib.hm.dag.entryBefore [ "setupLaunchAgents" ] ''
+        run mkdir -p ${lib.escapeShellArg logDir}
+      ''
+    );
+
+    launchd.agents.metla = mkIf (cfg.schedule.enable && pkgs.stdenv.isDarwin) {
+      enable = true;
+      config = {
+        Label = "dev.metla.sweep";
+        ProgramArguments = sweepArgs;
+        StartInterval = cfg.schedule.interval;
+        RunAtLoad = cfg.schedule.runAtLoad;
+        ProcessType = "Background";
+        LowPriorityIO = true;
+        Nice = 10;
+        EnvironmentVariables.PATH = schedulePath;
+        StandardOutPath = "${logDir}/sweep.log";
+        StandardErrorPath = "${logDir}/sweep.err.log";
+      };
+    };
+
+    systemd.user.services.metla-sweep = mkIf (cfg.schedule.enable && pkgs.stdenv.isLinux) {
+      Unit.Description = "metla periodic workspace and cache sweep";
+      Service = {
+        Type = "oneshot";
+        ExecStart = lib.escapeShellArgs sweepArgs;
+        Environment = "PATH=${schedulePath}";
+        Nice = 10;
+        IOSchedulingClass = "idle";
+      };
+    };
+
+    systemd.user.timers.metla-sweep = mkIf (cfg.schedule.enable && pkgs.stdenv.isLinux) {
+      Unit.Description = "Run metla sweep periodically";
+      Timer = {
+        OnBootSec = "10min";
+        OnUnitActiveSec = "${toString cfg.schedule.interval}s";
+        RandomizedDelaySec = "5min";
+        Persistent = true;
+      };
+      Install.WantedBy = [ "timers.target" ];
     };
   };
 }
