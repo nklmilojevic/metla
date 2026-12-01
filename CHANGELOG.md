@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.0 - 2026-12-01
+
+This release lets `metla clean` remove more caches and adds scheduled sweeps. It also fixes a security issue in the terminal user interface.
+
+### New features
+
+- `metla clean` now frees more space from build and developer caches. Global caches are opt-in, and sweeps can run on a schedule.
+
+### Fixes
+
+- metla now ignores implausible terminal resize reports. This fixes a security issue in the terminal library.
+
 ## v0.2.0 - 2026-10-22
 
 This release shows the progress of the `remove` and `clean` commands. You can see each result as it finishes.
