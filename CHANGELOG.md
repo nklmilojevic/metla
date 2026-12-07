@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.4.0 - 2026-12-07
+
+This release makes metla free disk space faster when space runs low. metla cleans toward a free-space target and reacts within minutes.
+
+### New features
+
+- The sweep now cleans toward the free-space target set by `sweep.target_free_gb`, and the schedule runs it every 5 minutes. Build directories that are not busy are cleaned sooner, so the disk stays free.
+
 ## v0.3.0 - 2026-12-01
 
 This release lets `metla clean` remove more caches and adds scheduled sweeps. It also fixes a security issue in the terminal user interface.
