@@ -68,7 +68,9 @@ A build directory is skipped unless --force is given while a process works
 inside it, a build tool works in its project or names it in its arguments,
 or cargo or SwiftPM holds its lock. Other processes in the project (shells,
 editors, agents) do not count. The npm cache is busy only during a package
-install. A booted simulator is never erased, even with --force.`,
+install. A booted simulator is never erased, even with --force, and a
+shut-down one only when it has not been booted for --older-than (7 days
+when not given).`,
 		Example: `  metla clean --dry-run
   metla clean --all --older-than 7d --dry-run
   metla clean --only cargo,swift,kache,go --yes

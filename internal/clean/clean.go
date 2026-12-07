@@ -95,6 +95,14 @@ func (t Target) Eligible(minSizeKB int64, minAge time.Duration, now time.Time) b
 	if t.SizeKB < minSizeKB {
 		return false
 	}
+	if t.Kind == KindSimData {
+		// Erasing a simulator loses app state that cannot be rebuilt, so it
+		// always needs a known last boot and an age, even when none is asked.
+		if minAge <= 0 {
+			minAge = SimDataDefaultAge
+		}
+		return !t.LastBuilt.IsZero() && now.Sub(t.LastBuilt) >= minAge
+	}
 	if minAge > 0 && !t.AgeManaged {
 		if t.LastBuilt.IsZero() || now.Sub(t.LastBuilt) < minAge {
 			return false

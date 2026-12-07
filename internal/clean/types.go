@@ -84,6 +84,10 @@ var KindHelp = map[Kind]string{
 	KindNPM:          "npm download cache",
 }
 
+// SimDataDefaultAge is how long a shut-down simulator device must have gone
+// unbooted before its data is erased when no age is given.
+const SimDataDefaultAge = 7 * 24 * time.Hour
+
 // ValidKind reports whether k is a known cleanup kind.
 func ValidKind(k Kind) bool { return slices.Contains(AllKinds, k) }
 

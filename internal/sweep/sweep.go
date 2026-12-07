@@ -170,6 +170,7 @@ type plan struct {
 	sysSkip     string
 	artifactAge time.Duration
 	systemAge   time.Duration
+	simDataAge  time.Duration // system_age, never shortened by disk pressure
 	worktreeAge time.Duration
 	minSizeKB   int64
 	wantPrune   bool
@@ -327,6 +328,7 @@ func buildPlan(opts Options, state State, now time.Time) plan {
 
 	pl.artifactAge, _ = config.ParseAge(sc.ArtifactAge)
 	pl.systemAge, _ = config.ParseAge(sc.SystemAge)
+	pl.simDataAge = pl.systemAge
 	pl.worktreeAge, _ = config.ParseAge(sc.WorktreeAge)
 	sysCooldown, _ := config.ParseAge(sc.SystemCooldown)
 	pressureAge, err := config.ParseAge(sc.PressureArtifactAge)
@@ -562,14 +564,15 @@ func tiers(pl plan) []time.Duration {
 }
 
 // tierLimit returns the idle age t must reach in tier ti, whose artifact age
-// is tier. Age-managed caches (kache, brew, nix, simulator runtimes) take
-// their own age and are cleaned in the first tier only.
+// is tier. Age-managed caches (kache, brew, nix, simulator runtimes) and
+// simulator device data take their own age and are cleaned in the first
+// tier only.
 func tierLimit(t clean.Target, pl plan, ti int, tier time.Duration) (time.Duration, bool) {
 	base := effectiveAgeLimit(t, pl)
 	if ti == 0 {
 		return base, true
 	}
-	if t.AgeManaged {
+	if t.AgeManaged || t.Kind == clean.KindSimData {
 		return 0, false
 	}
 	return min(base, tier), true
@@ -603,6 +606,9 @@ func skippedItem(t clean.Target, reason string) ItemResult {
 func effectiveAgeLimit(t clean.Target, pl plan) time.Duration {
 	if t.Scope != clean.ScopeSystem {
 		return pl.artifactAge
+	}
+	if t.Kind == clean.KindSimData {
+		return pl.simDataAge
 	}
 	// Under disk pressure, allow non-age-managed system caches (go, npm)
 	// to be cleared even if recently used.
