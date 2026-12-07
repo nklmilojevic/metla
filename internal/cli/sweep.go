@@ -34,10 +34,11 @@ systemd timers:
      (default 24h) at or above sweep.relaxed_free_gb (default 120 GB),
      sliding linearly down to sweep.pressure_artifact_age (default 1h) at
      sweep.low_disk_gb (default 40 GB).
-  4. Below sweep.low_disk_gb, enters disk-pressure mode: no system cooldown,
-     and cleaning works toward sweep.target_free_gb (default 80 GB), largest
-     first, escalating from pressure_artifact_age to 10 minutes to any idle
-     artifact, and stopping once the target is reached.
+  4. Below sweep.low_disk_gb, enters disk-pressure mode: the system cooldown
+     shrinks to sweep.full_interval, and cleaning works toward
+     sweep.target_free_gb (default 80 GB), largest first, escalating from
+     pressure_artifact_age to 10 minutes to any idle artifact, and stopping
+     once the target is reached.
   5. Prunes stale git worktree records (and optionally removes old safe
      worktrees when sweep.remove_safe is enabled or --worktrees is passed).
   6. Cleans idle project build artifacts (Cargo, Swift, Xcode, Node, Zig,

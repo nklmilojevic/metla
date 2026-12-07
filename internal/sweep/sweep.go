@@ -368,8 +368,16 @@ func buildPlan(opts Options, state State, now time.Time) plan {
 	pl.minSizeKB = int64(minSizeMB) * 1024
 
 	if sc.System != nil && *sc.System {
+		// Under pressure the schedule runs a full sweep every few minutes;
+		// global caches are still cleaned at most once per full_interval, or
+		// each run would wipe caches the builds in between just refilled.
+		if pl.pressure {
+			if d, err := config.ParseAge(sc.FullInterval); err == nil {
+				sysCooldown = min(sysCooldown, d)
+			}
+		}
 		switch {
-		case opts.ForceSystem || pl.pressure || sysCooldown == 0 || state.LastSystemClean.IsZero():
+		case opts.ForceSystem || sysCooldown == 0 || state.LastSystemClean.IsZero():
 			pl.runSystem = true
 		case now.Sub(state.LastSystemClean) >= sysCooldown:
 			pl.runSystem = true
