@@ -30,7 +30,7 @@ const (
 const (
 	LaunchdLabel    = "dev.metla.sweep"
 	SystemdUnit     = "metla-sweep"
-	DefaultInterval = time.Hour
+	DefaultInterval = 5 * time.Minute
 	MinInterval     = 5 * time.Minute
 )
 
@@ -44,15 +44,20 @@ type Spec struct {
 	LogDir    string
 }
 
+// SweepArgs are the arguments every scheduled run passes to metla. The timer
+// fires often; --if-needed keeps all but the due runs to a statfs.
+var SweepArgs = []string{"sweep", "--yes", "--if-needed"}
+
 // Info describes the current schedule installation and last sweep run.
 type Info struct {
-	Backend    string      `json:"backend"`
-	Path       string      `json:"path"`
-	Installed  bool        `json:"installed"`
-	NixManaged bool        `json:"nix_managed"`
-	Loaded     bool        `json:"loaded"`
-	LogPath    string      `json:"log_path"`
-	LastSweep  sweep.State `json:"last_sweep"`
+	Backend    string       `json:"backend"`
+	Path       string       `json:"path"`
+	Installed  bool         `json:"installed"`
+	NixManaged bool         `json:"nix_managed"`
+	Loaded     bool         `json:"loaded"`
+	LogPath    string       `json:"log_path"`
+	LastSweep  sweep.State  `json:"last_sweep"`
+	Last24h    sweep.Recent `json:"last_24h"`
 }
 
 // DefaultSpec builds a Spec for the running binary and user environment.
@@ -134,8 +139,9 @@ func BuildPATH(home, currentPATH string) string {
 
 // RenderLaunchdPlist returns a launchd LaunchAgent plist XML document.
 func RenderLaunchdPlist(spec Spec) string {
-	args := make([]string, 0, 3+len(spec.ExtraArgs))
-	args = append(args, spec.Binary, "sweep", "--yes")
+	args := make([]string, 0, 1+len(SweepArgs)+len(spec.ExtraArgs))
+	args = append(args, spec.Binary)
+	args = append(args, SweepArgs...)
 	args = append(args, spec.ExtraArgs...)
 
 	var b strings.Builder
@@ -183,8 +189,9 @@ func xmlEscape(s string) string {
 
 // RenderSystemdService returns the systemd user service unit content.
 func RenderSystemdService(spec Spec) string {
-	args := make([]string, 0, 3+len(spec.ExtraArgs))
-	args = append(args, quoteSystemd(spec.Binary), "sweep", "--yes")
+	args := make([]string, 0, 1+len(SweepArgs)+len(spec.ExtraArgs))
+	args = append(args, quoteSystemd(spec.Binary))
+	args = append(args, SweepArgs...)
 	for _, a := range spec.ExtraArgs {
 		args = append(args, quoteSystemd(a))
 	}
@@ -357,9 +364,11 @@ func Uninstall(ctx context.Context, force bool) (string, error) {
 // Status inspects the current platform schedule and last sweep state.
 func Status(ctx context.Context, stateDir string) (Info, error) {
 	logDir, _ := config.LogDir()
+	st := sweep.LoadState(stateDir)
 	info := Info{
 		LogPath:   filepath.Join(logDir, "sweep.log"),
-		LastSweep: sweep.LoadState(stateDir),
+		LastSweep: st,
+		Last24h:   st.Recent(time.Now()),
 	}
 	switch runtime.GOOS {
 	case osDarwin:

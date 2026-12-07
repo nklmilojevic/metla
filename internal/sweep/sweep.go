@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/nklmilojevic/metla/internal/clean"
@@ -40,6 +41,54 @@ type State struct {
 	LastPruned      int       `json:"last_pruned"`
 	LastRemoved     int       `json:"last_removed"`
 	LastCleaned     int       `json:"last_cleaned"`
+
+	LastCleanRun          time.Time   `json:"last_clean_run,omitzero"`
+	LastCleanFreedKB      int64       `json:"last_clean_freed_kb,omitempty"`
+	LastCleanCount        int         `json:"last_clean_count,omitempty"`
+	LastPressureRun       time.Time   `json:"last_pressure_run,omitzero"`
+	LastPressureMissed    bool        `json:"last_pressure_missed,omitempty"`
+	LastPressureFreeAfter uint64      `json:"last_pressure_free_after_bytes,omitempty"`
+	LastPressureTarget    uint64      `json:"last_pressure_target_bytes,omitempty"`
+	History               []RunRecord `json:"history,omitempty"`
+}
+
+// RunRecord is one full sweep in State.History.
+type RunRecord struct {
+	At           time.Time `json:"at"`
+	FreedKB      int64     `json:"freed_kb"`
+	Cleaned      int       `json:"cleaned"`
+	Pressure     bool      `json:"pressure,omitempty"`
+	TargetMissed bool      `json:"target_missed,omitempty"`
+}
+
+// History keeps the full sweeps of the last historyWindow, at most
+// historyMax of them (one every 5 minutes under constant disk pressure).
+const (
+	historyWindow = 24 * time.Hour
+	historyMax    = 288
+)
+
+// Recent totals the full sweeps of the last 24 hours.
+type Recent struct {
+	Runs        int   `json:"runs"`
+	CleanedRuns int   `json:"cleaned_runs"`
+	FreedKB     int64 `json:"freed_kb"`
+}
+
+// Recent totals the history entries within the last 24 hours of now.
+func (s State) Recent(now time.Time) Recent {
+	var r Recent
+	for _, h := range s.History {
+		if now.Sub(h.At) > historyWindow {
+			continue
+		}
+		r.Runs++
+		r.FreedKB += h.FreedKB
+		if h.Cleaned > 0 {
+			r.CleanedRuns++
+		}
+	}
+	return r
 }
 
 // Options controls a single sweep execution.
@@ -52,10 +101,14 @@ type Options struct {
 	RemoveSafe  *bool
 	ArtifactAge *time.Duration
 	LowDiskGB   *int
-	Busy        func(string) []scan.Proc
-	PRs         func(ctx context.Context, repoDir, branch string) *scan.PR
-	FreeBytesFn func(string) (uint64, error)
-	Now         time.Time
+	// TargetFreeGB overrides sweep.target_free_gb.
+	TargetFreeGB *int
+	Busy         func(string) []scan.Proc
+	// PackageInstalls lists running package installs (see clean.FindOptions).
+	PackageInstalls func() []scan.Proc
+	PRs             func(ctx context.Context, repoDir, branch string) *scan.PR
+	FreeBytesFn     func(string) (uint64, error)
+	Now             time.Time
 }
 
 // ItemResult records what happened to one cleaned target during a sweep.
@@ -85,7 +138,23 @@ type Report struct {
 	Removed         []remove.Result      `json:"removed,omitempty"`
 	Cleaned         []ItemResult         `json:"cleaned,omitempty"`
 	FreedKB         int64                `json:"freed_kb"`
+	ArtifactAge     string               `json:"artifact_age"`
+	TargetFreeBytes uint64               `json:"target_free_bytes,omitempty"`
+	TargetMissed    bool                 `json:"target_missed,omitempty"`
+	Young           Tally                `json:"kept_young"`
+	Busy            Tally                `json:"kept_busy"`
 	Errors          []string             `json:"errors,omitempty"`
+}
+
+// Tally counts artifacts a sweep left in place for one reason.
+type Tally struct {
+	Count  int   `json:"count"`
+	SizeKB int64 `json:"size_kb"`
+}
+
+func (t *Tally) add(kb int64) {
+	t.Count++
+	t.SizeKB += kb
 }
 
 type plan struct {
@@ -93,10 +162,15 @@ type plan struct {
 	diskPath    string
 	freeFn      func(string) (uint64, error)
 	pressure    bool
+	freeBefore  uint64
+	freeKnown   bool
+	goalBytes   uint64 // free space pressure mode cleans toward; 0 = none
+	ageFixed    bool   // --artifact-age given: no sliding, no escalation
 	runSystem   bool
 	sysSkip     string
 	artifactAge time.Duration
 	systemAge   time.Duration
+	simDataAge  time.Duration // system_age, never shortened by disk pressure
 	worktreeAge time.Duration
 	minSizeKB   int64
 	wantPrune   bool
@@ -155,9 +229,11 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	}
 
 	state := LoadState(opts.StateDir)
-	pl, freeBefore := buildPlan(opts, state, now)
-	rep.FreeBeforeBytes = freeBefore
+	pl := buildPlan(opts, state, now)
+	rep.FreeBeforeBytes = pl.freeBefore
 	rep.Pressure = pl.pressure
+	rep.ArtifactAge = FormatAge(pl.artifactAge)
+	rep.TargetFreeBytes = pl.goalBytes
 	rep.SystemRan = pl.runSystem
 	rep.SystemSkipped = pl.sysSkip
 
@@ -169,7 +245,10 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	sweepWorktrees(ctx, opts, pl, found, &rep)
 	sweepArtifacts(ctx, opts, pl, found, &rep)
 
-	if free, err := pl.freeFn(pl.diskPath); err == nil {
+	switch free, err := pl.freeFn(pl.diskPath); {
+	case opts.DryRun && pl.freeKnown:
+		rep.FreeAfterBytes = pl.freeBefore + uint64(rep.FreedKB)*1024
+	case err == nil:
 		rep.FreeAfterBytes = free
 	}
 	rep.DurationMs = time.Since(start).Milliseconds()
@@ -180,54 +259,108 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	return rep, nil
 }
 
-func buildPlan(opts Options, state State, now time.Time) (plan, uint64) {
+// NeedsRun is the cheap check behind `sweep --if-needed`: one state-file
+// read and one statfs. A full sweep is due when free space is below the
+// disk-pressure threshold or the last full sweep is older than
+// sweep.full_interval.
+func NeedsRun(opts Options) bool {
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	last := LoadState(opts.StateDir).LastRun
+	interval, err := config.ParseAge(opts.Config.Sweep.FullInterval)
+	if err != nil || last.IsZero() || now.Sub(last) >= interval {
+		return true
+	}
+	free, err := freeFn(opts)(diskPath(opts))
+	if err != nil {
+		return true
+	}
+	low := lowDiskGB(opts)
+	return low > 0 && free < gib(low)
+}
+
+func diskPath(opts Options) string {
+	if len(opts.Roots) > 0 {
+		return opts.Roots[0]
+	}
+	return "/"
+}
+
+func freeFn(opts Options) func(string) (uint64, error) {
+	if opts.FreeBytesFn != nil {
+		return opts.FreeBytesFn
+	}
+	return clean.FreeBytes
+}
+
+func lowDiskGB(opts Options) int {
+	if opts.LowDiskGB != nil {
+		return *opts.LowDiskGB
+	}
+	if opts.Config.Sweep.LowDiskGB != nil {
+		return *opts.Config.Sweep.LowDiskGB
+	}
+	return config.DefaultSweepLowDiskGB
+}
+
+func gib(n int) uint64 { return uint64(n) << 30 }
+
+func buildPlan(opts Options, state State, now time.Time) plan {
 	sc := opts.Config.Sweep
 	pl := plan{
 		now:        now,
-		diskPath:   "/",
-		freeFn:     opts.FreeBytesFn,
+		diskPath:   diskPath(opts),
+		freeFn:     freeFn(opts),
 		wantPrune:  sc.Prune == nil || *sc.Prune,
 		wantRemove: sc.RemoveSafe,
-	}
-	if len(opts.Roots) > 0 {
-		pl.diskPath = opts.Roots[0]
-	}
-	if pl.freeFn == nil {
-		pl.freeFn = clean.FreeBytes
 	}
 	if opts.RemoveSafe != nil {
 		pl.wantRemove = *opts.RemoveSafe
 	}
 
-	var freeBefore uint64
+	lowGB := lowDiskGB(opts)
 	if free, err := pl.freeFn(pl.diskPath); err == nil {
-		freeBefore = free
-		lowGB := config.DefaultSweepLowDiskGB
-		if sc.LowDiskGB != nil {
-			lowGB = *sc.LowDiskGB
-		}
-		if opts.LowDiskGB != nil {
-			lowGB = *opts.LowDiskGB
-		}
-		if lowGB > 0 && free < uint64(lowGB)*(1<<30) {
-			pl.pressure = true
-		}
+		pl.freeBefore, pl.freeKnown = free, true
+		pl.pressure = lowGB > 0 && free < gib(lowGB)
 	}
 
 	pl.artifactAge, _ = config.ParseAge(sc.ArtifactAge)
 	pl.systemAge, _ = config.ParseAge(sc.SystemAge)
+	pl.simDataAge = pl.systemAge
 	pl.worktreeAge, _ = config.ParseAge(sc.WorktreeAge)
 	sysCooldown, _ := config.ParseAge(sc.SystemCooldown)
-	if pl.pressure {
-		if d, err := config.ParseAge(sc.PressureArtifactAge); err == nil {
-			pl.artifactAge = d
-		}
+	pressureAge, err := config.ParseAge(sc.PressureArtifactAge)
+	if err != nil {
+		pressureAge = pl.artifactAge
+	}
+	switch {
+	case pl.pressure:
+		pl.artifactAge = pressureAge
 		if d, err := config.ParseAge(sc.PressureSystemAge); err == nil {
 			pl.systemAge = d
 		}
+		targetGB := config.DefaultSweepTargetFreeGB
+		if sc.TargetFreeGB != nil {
+			targetGB = *sc.TargetFreeGB
+		}
+		if opts.TargetFreeGB != nil {
+			targetGB = *opts.TargetFreeGB
+		}
+		if targetGB > 0 {
+			pl.goalBytes = gib(max(targetGB, lowGB))
+		}
+	case pl.freeKnown:
+		relaxedGB := config.DefaultSweepRelaxedFreeGB
+		if sc.RelaxedFreeGB != nil {
+			relaxedGB = *sc.RelaxedFreeGB
+		}
+		pl.artifactAge = slidingAge(pl.freeBefore, gib(lowGB), gib(relaxedGB), pressureAge, pl.artifactAge)
 	}
 	if opts.ArtifactAge != nil {
 		pl.artifactAge = *opts.ArtifactAge
+		pl.ageFixed = true
 	}
 
 	minSizeMB := config.DefaultSweepMinSizeMB
@@ -237,8 +370,16 @@ func buildPlan(opts Options, state State, now time.Time) (plan, uint64) {
 	pl.minSizeKB = int64(minSizeMB) * 1024
 
 	if sc.System != nil && *sc.System {
+		// Under pressure the schedule runs a full sweep every few minutes;
+		// global caches are still cleaned at most once per full_interval, or
+		// each run would wipe caches the builds in between just refilled.
+		if pl.pressure {
+			if d, err := config.ParseAge(sc.FullInterval); err == nil {
+				sysCooldown = min(sysCooldown, d)
+			}
+		}
 		switch {
-		case opts.ForceSystem || pl.pressure || sysCooldown == 0 || state.LastSystemClean.IsZero():
+		case opts.ForceSystem || sysCooldown == 0 || state.LastSystemClean.IsZero():
 			pl.runSystem = true
 		case now.Sub(state.LastSystemClean) >= sysCooldown:
 			pl.runSystem = true
@@ -247,7 +388,32 @@ func buildPlan(opts Options, state State, now time.Time) (plan, uint64) {
 			pl.sysSkip = fmt.Sprintf("cooldown (%s remaining)", remaining)
 		}
 	}
-	return pl, freeBefore
+	return pl
+}
+
+// slidingAge interpolates the artifact idle age linearly with free space:
+// lowAge at or below low, highAge at or above high.
+func slidingAge(free, low, high uint64, lowAge, highAge time.Duration) time.Duration {
+	switch {
+	case free >= high:
+		return highAge
+	case free <= low:
+		return lowAge
+	}
+	frac := float64(free-low) / float64(high-low)
+	return (lowAge + time.Duration(frac*float64(highAge-lowAge))).Round(time.Minute)
+}
+
+// FormatAge prints a duration without trailing zero units (24h, 3h20m, 10m).
+func FormatAge(d time.Duration) string {
+	s := d.String()
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+	}
+	if strings.HasSuffix(s, "h0m") {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return s
 }
 
 func sweepWorktrees(ctx context.Context, opts Options, pl plan, found discover.Result, rep *Report) {
@@ -305,15 +471,16 @@ func sweepArtifacts(ctx context.Context, opts Options, pl plan, found discover.R
 		skipKinds[clean.Kind(k)] = true
 	}
 	findOpts := clean.FindOptions{
-		Roots:      opts.Roots,
-		MaxDepth:   cfg.MaxDepth,
-		Skip:       cfg.Skip,
-		Worktrees:  listCleanWorktrees(ctx, found),
-		SkipKinds:  skipKinds,
-		IncludeSys: pl.runSystem,
-		OlderThan:  pl.systemAge,
-		Busy:       opts.Busy,
-		Now:        pl.now,
+		Roots:           opts.Roots,
+		MaxDepth:        cfg.MaxDepth,
+		Skip:            cfg.Skip,
+		Worktrees:       listCleanWorktrees(ctx, found),
+		SkipKinds:       skipKinds,
+		IncludeSys:      pl.runSystem,
+		OlderThan:       pl.systemAge,
+		Busy:            opts.Busy,
+		PackageInstalls: opts.PackageInstalls,
+		Now:             pl.now,
 	}
 	if len(cfg.Clean.Kinds) > 0 {
 		allow := map[clean.Kind]bool{}
@@ -327,25 +494,121 @@ func sweepArtifacts(ctx context.Context, opts Options, pl plan, found discover.R
 		findOpts.Kinds = allow
 	}
 
+	var idle []clean.Target
 	for _, t := range clean.Find(ctx, findOpts) {
-		ageLimit := effectiveAgeLimit(t, pl)
-		if !t.Eligible(pl.minSizeKB, ageLimit, pl.now) {
-			continue
+		switch {
+		case t.Blocked != "":
+			rep.Busy.add(t.SizeKB)
+			rep.Cleaned = append(rep.Cleaned, skippedItem(t, t.Blocked))
+		case t.SizeKB < pl.minSizeKB:
+		case len(t.Busy) > 0:
+			rep.Busy.add(t.SizeKB)
+			if pl.goalBytes > 0 || t.Eligible(0, effectiveAgeLimit(t, pl), pl.now) {
+				rep.Cleaned = append(rep.Cleaned, skippedItem(t, formatBusy(t.Busy[0])))
+			}
+		default:
+			idle = append(idle, t)
 		}
-		ir := runOneTarget(ctx, t, ageLimit, opts.DryRun)
-		if ir.Status == StatusCleaned || ir.Status == StatusWouldClean {
-			rep.FreedKB += ir.FreedKB
+	}
+
+	cleaned := make([]bool, len(idle))
+	free := pl.freeBefore
+	for ti, tier := range tiers(pl) {
+		for i, t := range idle {
+			if cleaned[i] {
+				continue
+			}
+			if pl.goalBytes > 0 && free >= pl.goalBytes {
+				break
+			}
+			limit, ok := tierLimit(t, pl, ti, tier)
+			if !ok || !t.Eligible(0, limit, pl.now) {
+				continue
+			}
+			cleaned[i] = true
+			ir := runOneTarget(ctx, t, limit, opts.DryRun)
+			rep.Cleaned = append(rep.Cleaned, ir)
+			switch ir.Status {
+			case StatusFailed:
+				rep.Errors = append(rep.Errors, fmt.Sprintf("clean %s (%s): %s", t.Kind, t.TargetDir, ir.Error))
+				continue
+			case StatusCleaned, StatusWouldClean:
+				rep.FreedKB += ir.FreedKB
+			}
+			free = freeAfter(pl, free, ir, opts.DryRun)
 		}
-		if ir.Status == StatusFailed {
-			rep.Errors = append(rep.Errors, fmt.Sprintf("clean %s (%s): %s", t.Kind, t.TargetDir, ir.Error))
+	}
+	rep.TargetMissed = pl.goalBytes > 0 && free < pl.goalBytes
+	if pl.goalBytes > 0 && !rep.TargetMissed {
+		return
+	}
+	for i, t := range idle {
+		if !cleaned[i] {
+			rep.Young.add(t.SizeKB)
 		}
-		rep.Cleaned = append(rep.Cleaned, ir)
+	}
+}
+
+// pressureTiers are the idle ages disk-pressure mode escalates through after
+// pressure_artifact_age while free space is still below the target.
+var pressureTiers = []time.Duration{10 * time.Minute, 0}
+
+// tiers lists the artifact idle ages to clean at, in order. Normal mode and
+// an explicit --artifact-age clean once at the plan's age; pressure mode
+// with a free-space target escalates.
+func tiers(pl plan) []time.Duration {
+	if pl.goalBytes == 0 || pl.ageFixed {
+		return []time.Duration{pl.artifactAge}
+	}
+	return append([]time.Duration{pl.artifactAge}, pressureTiers...)
+}
+
+// tierLimit returns the idle age t must reach in tier ti, whose artifact age
+// is tier. Age-managed caches (kache, brew, nix, simulator runtimes) and
+// simulator device data take their own age and are cleaned in the first
+// tier only.
+func tierLimit(t clean.Target, pl plan, ti int, tier time.Duration) (time.Duration, bool) {
+	base := effectiveAgeLimit(t, pl)
+	if ti == 0 {
+		return base, true
+	}
+	if t.AgeManaged || t.Kind == clean.KindSimData {
+		return 0, false
+	}
+	return min(base, tier), true
+}
+
+// freeAfter re-reads free space after a clean; a dry run adds the size it
+// would have freed instead.
+func freeAfter(pl plan, free uint64, ir ItemResult, dryRun bool) uint64 {
+	estimate := free + uint64(max(ir.FreedKB, 0))*1024
+	if dryRun {
+		return estimate
+	}
+	if now, err := pl.freeFn(pl.diskPath); err == nil {
+		return now
+	}
+	return estimate
+}
+
+func skippedItem(t clean.Target, reason string) ItemResult {
+	return ItemResult{
+		Kind:      t.Kind,
+		Scope:     t.Scope,
+		Dir:       t.Dir,
+		TargetDir: t.TargetDir,
+		SizeKB:    t.SizeKB,
+		Status:    StatusSkipped,
+		Error:     reason,
 	}
 }
 
 func effectiveAgeLimit(t clean.Target, pl plan) time.Duration {
 	if t.Scope != clean.ScopeSystem {
 		return pl.artifactAge
+	}
+	if t.Kind == clean.KindSimData {
+		return pl.simDataAge
 	}
 	// Under disk pressure, allow non-age-managed system caches (go, npm)
 	// to be cleared even if recently used.
@@ -364,9 +627,6 @@ func runOneTarget(ctx context.Context, t clean.Target, ageLimit time.Duration, d
 		SizeKB:    t.SizeKB,
 	}
 	switch {
-	case len(t.Busy) > 0:
-		ir.Status = StatusSkipped
-		ir.Error = formatBusy(t.Busy[0])
 	case dryRun:
 		ir.Status = StatusWouldClean
 		ir.FreedKB = t.SizeKB
@@ -396,7 +656,39 @@ func persistState(stateDir string, prev State, rep Report, pl plan) {
 	next.LastPruned = countPruned(rep.Pruned)
 	next.LastRemoved = countRemoved(rep.Removed)
 	next.LastCleaned = countCleaned(rep.Cleaned)
+	if next.LastCleaned > 0 || next.LastRemoved > 0 {
+		next.LastCleanRun = pl.now
+		next.LastCleanFreedKB = rep.FreedKB
+		next.LastCleanCount = next.LastCleaned + next.LastRemoved
+	}
+	if rep.Pressure {
+		next.LastPressureRun = pl.now
+		next.LastPressureMissed = rep.TargetMissed
+		next.LastPressureFreeAfter = rep.FreeAfterBytes
+		next.LastPressureTarget = rep.TargetFreeBytes
+	}
+	next.History = appendHistory(prev.History, RunRecord{
+		At:           pl.now,
+		FreedKB:      rep.FreedKB,
+		Cleaned:      next.LastCleaned + next.LastRemoved,
+		Pressure:     rep.Pressure,
+		TargetMissed: rep.TargetMissed,
+	})
 	_ = saveState(stateDir, next)
+}
+
+func appendHistory(prev []RunRecord, r RunRecord) []RunRecord {
+	out := make([]RunRecord, 0, min(len(prev)+1, historyMax))
+	for _, h := range prev {
+		if r.At.Sub(h.At) <= historyWindow {
+			out = append(out, h)
+		}
+	}
+	out = append(out, r)
+	if len(out) > historyMax {
+		out = out[len(out)-historyMax:]
+	}
+	return out
 }
 
 func listCleanWorktrees(ctx context.Context, found discover.Result) []clean.Worktree {

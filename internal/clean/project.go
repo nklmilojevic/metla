@@ -530,7 +530,37 @@ func removeVerifiedDir(dir string, verify func(string) bool) error {
 	return os.RemoveAll(cleanPath)
 }
 
-func checkTargetBusy(t Target, busyFn func(string) []scan.Proc) []scan.Proc {
+// jsTools run dev servers and bundlers. One with its cwd in a project protects
+// that project's framework caches, but a long-lived node process (an MCP
+// server, an editor helper) must not pin a Rust or Swift build directory.
+var jsTools = map[string]bool{
+	"node": true, "bun": true, "deno": true, "esbuild": true, "turbo": true, "vite": true,
+	"npm": true, "pnpm": true, "yarn": true,
+}
+
+// buildsKind reports whether command, working in a project, may be writing
+// that project's artifacts of kind k.
+func buildsKind(k Kind, command string) bool {
+	name := filepath.Base(command)
+	if jsTools[name] {
+		return k == KindNode
+	}
+	return busy.IsBuildTool(name)
+}
+
+// checkTargetBusy finds what makes t unsafe to clean: any process working
+// inside the artifact directory itself, a build tool working in the project
+// or naming the artifact in its arguments, or a held build lock. Other
+// processes in the project (shells, editors, agents) do not count; removing a
+// rebuildable artifact under them is harmless. The npm cache is busy only
+// while a package install runs.
+func checkTargetBusy(t Target, busyFn func(string) []scan.Proc, installs func() []scan.Proc) []scan.Proc {
+	if t.Kind == KindNPM {
+		if installs == nil {
+			return nil
+		}
+		return installs()
+	}
 	seen := map[int]bool{}
 	for _, p := range t.Busy {
 		if p.PID != 0 {
@@ -538,9 +568,9 @@ func checkTargetBusy(t Target, busyFn func(string) []scan.Proc) []scan.Proc {
 		}
 	}
 	var out []scan.Proc
-	addProcs := func(ps []scan.Proc) {
+	addProcs := func(ps []scan.Proc, keep func(scan.Proc) bool) {
 		for _, p := range ps {
-			if editors[p.Command] || (p.PID != 0 && seen[p.PID]) {
+			if editors[p.Command] || (p.PID != 0 && seen[p.PID]) || !keep(p) {
 				continue
 			}
 			if p.PID != 0 {
@@ -550,11 +580,11 @@ func checkTargetBusy(t Target, busyFn func(string) []scan.Proc) []scan.Proc {
 		}
 	}
 	if busyFn != nil {
-		if t.Dir != "" {
-			addProcs(busyFn(t.Dir))
+		if t.TargetDir != "" {
+			addProcs(busyFn(t.TargetDir), func(scan.Proc) bool { return true })
 		}
-		if t.TargetDir != "" && t.TargetDir != t.Dir {
-			addProcs(busyFn(t.TargetDir))
+		if t.Dir != "" && t.Dir != t.TargetDir {
+			addProcs(busyFn(t.Dir), func(p scan.Proc) bool { return buildsKind(t.Kind, p.Command) })
 		}
 	}
 	switch t.Kind {

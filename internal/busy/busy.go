@@ -34,10 +34,25 @@ var buildTools = map[string]bool{
 	"nix": true, "nix-build": true, "node": true, "esbuild": true, "turbo": true,
 }
 
+// packageManagers write the npm download cache when they run one of
+// installCommands. npx and "npm exec" are left out on purpose: they stay
+// alive as the parent of long-running tools such as MCP servers, and those
+// run from _npx, which `npm cache clean` does not touch.
+var packageManagers = map[string]bool{"npm": true, "pnpm": true, "yarn": true, "bun": true}
+
+var installCommands = map[string]bool{
+	"install": true, "i": true, "ci": true, "add": true, "update": true, "up": true,
+	"upgrade": true, "create": true, "init": true, "rebuild": true, "dedupe": true,
+}
+
+// IsBuildTool reports whether command is a compiler, linker or build driver.
+func IsBuildTool(command string) bool { return buildTools[filepath.Base(command)] }
+
 // Table maps working directories and active build arguments to processes.
 type Table struct {
 	cwds       map[string][]scan.Proc
 	buildProcs []buildProc
+	installs   []scan.Proc
 }
 
 type buildProc struct {
@@ -56,7 +71,9 @@ func Snapshot() *Table {
 	}
 	skip := ancestors(os.Getpid())
 	t := build(procs, skip)
-	t.buildProcs = filterBuildProcs(fromPS(), skip)
+	ps := fromPS()
+	t.buildProcs = filterBuildProcs(ps, skip)
+	t.installs = filterInstalls(ps, skip)
 	return t
 }
 
@@ -121,6 +138,46 @@ func (t *Table) Using(path string) []scan.Proc {
 		}
 	}
 	return out
+}
+
+// PackageInstalls returns running npm, pnpm, yarn or bun processes that
+// install or fetch packages and so write the npm cache.
+func (t *Table) PackageInstalls() []scan.Proc {
+	if t == nil {
+		return nil
+	}
+	return t.installs
+}
+
+func filterInstalls(in []buildProc, skip map[int]bool) []scan.Proc {
+	var out []scan.Proc
+	for _, bp := range in {
+		if !skip[bp.proc.PID] && isInstall(bp.args) {
+			out = append(out, bp.proc)
+		}
+	}
+	return out
+}
+
+// isInstall finds a package manager and an install-type subcommand among the
+// leading arguments, so both "npm install" (npm's process title) and
+// "node /usr/local/bin/yarn add x" match.
+func isInstall(args string) bool {
+	fields := strings.Fields(args)
+	for i := 0; i < len(fields) && i < 3; i++ {
+		name := strings.TrimSuffix(filepath.Base(fields[i]), ".js")
+		if !packageManagers[name] {
+			continue
+		}
+		for _, f := range fields[i+1:] {
+			if strings.HasPrefix(f, "-") {
+				continue
+			}
+			return installCommands[f]
+		}
+		return name == "yarn"
+	}
+	return false
 }
 
 func fromPS() []buildProc {

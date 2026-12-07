@@ -33,7 +33,7 @@ let
   ];
 
   schedulePath = lib.concatStringsSep ":" (cfg.schedule.path ++ defaultSchedulePath);
-  sweepArgs = [ "${lib.getExe cfg.package}" "sweep" "--yes" ] ++ cfg.schedule.extraArgs;
+  sweepArgs = [ "${lib.getExe cfg.package}" "sweep" "--yes" "--if-needed" ] ++ cfg.schedule.extraArgs;
   cleanSettings = lib.filterAttrs (_: v: v != null) cfg.settings;
 in
 {
@@ -88,8 +88,12 @@ in
 
       interval = mkOption {
         type = types.ints.positive;
-        default = 3600;
-        description = "Seconds between background sweeps (default: 3600 = hourly).";
+        default = 300;
+        description = ''
+          Seconds between free-space checks (default: 300). Each run passes
+          `--if-needed`, so a full sweep happens only when the disk is low or
+          the last one is older than `sweep.full_interval` (default 1h).
+        '';
       };
 
       runAtLoad = mkOption {
@@ -102,7 +106,7 @@ in
         type = types.listOf types.str;
         default = [ ];
         example = [ "--low-disk-gb" "50" ];
-        description = "Extra CLI arguments appended to `metla sweep --yes`.";
+        description = "Extra CLI arguments appended to `metla sweep --yes --if-needed`.";
       };
 
       path = mkOption {

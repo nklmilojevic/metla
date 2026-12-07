@@ -27,6 +27,7 @@ const (
 	// System / global developer caches.
 	KindXcodeDerived Kind = "xcode-derived"
 	KindSimulator    Kind = "simulator"
+	KindSimData      Kind = "simulator-data"
 	KindKache        Kind = "kache"
 	KindGo           Kind = "go"
 	KindHomebrew     Kind = "homebrew"
@@ -54,6 +55,7 @@ var ProjectKinds = []Kind{
 var SystemKinds = []Kind{
 	KindXcodeDerived,
 	KindSimulator,
+	KindSimData,
 	KindKache,
 	KindGo,
 	KindHomebrew,
@@ -74,6 +76,7 @@ var KindHelp = map[Kind]string{
 	KindPython:       "Python caches (.pytest_cache, .mypy_cache, .ruff_cache, .tox)",
 	KindXcodeDerived: "global ~/Library/Developer/Xcode/DerivedData entries (macOS)",
 	KindSimulator:    "superseded duplicate simulator runtimes and unavailable devices (macOS)",
+	KindSimData:      "data of shut-down simulator devices not booted recently, erased with simctl (macOS)",
 	KindKache:        "kache compiler cache",
 	KindGo:           "Go build cache (go clean -cache)",
 	KindHomebrew:     "Homebrew download cache (brew cleanup)",
@@ -81,8 +84,16 @@ var KindHelp = map[Kind]string{
 	KindNPM:          "npm download cache",
 }
 
+// SimDataDefaultAge is how long a shut-down simulator device must have gone
+// unbooted before its data is erased when no age is given.
+const SimDataDefaultAge = 7 * 24 * time.Hour
+
 // ValidKind reports whether k is a known cleanup kind.
 func ValidKind(k Kind) bool { return slices.Contains(AllKinds, k) }
+
+// premeasured kinds get SizeKB and LastBuilt from their discovery and have no
+// directory a process could be working in.
+func premeasured(k Kind) bool { return k == KindSimulator || k == KindSimData || k == KindNix }
 
 // IsSystemKind reports whether k is a global/system cache kind.
 func IsSystemKind(k Kind) bool { return slices.Contains(SystemKinds, k) }
@@ -106,6 +117,7 @@ type Target struct {
 	LastBuilt  time.Time   `json:"last_built"`
 	AgeDays    int         `json:"age_days"`
 	Busy       []scan.Proc `json:"busy,omitempty"`
+	Blocked    string      `json:"blocked,omitempty"`
 	AgeManaged bool        `json:"-"`
 
 	cleanFn func(ctx context.Context, opts CleanOptions) (freedKB int64, err error)
@@ -123,7 +135,10 @@ type FindOptions struct {
 	OnlySys    bool
 	OlderThan  time.Duration // passed to simulator / system discovery where age determines eligibility
 	Busy       func(string) []scan.Proc
-	Now        time.Time
+	// PackageInstalls lists running package installs; they make the npm
+	// cache busy. Nil means none are running.
+	PackageInstalls func() []scan.Proc
+	Now             time.Time
 }
 
 // CleanOptions tunes how an individual Target is cleaned.
