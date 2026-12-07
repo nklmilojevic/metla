@@ -28,6 +28,9 @@ func discoverSystemTargets(ctx context.Context, opts FindOptions, want map[Kind]
 	if want[KindSimulator] && runtime.GOOS == osDarwin {
 		out = append(out, findSimulatorTargets(ctx, opts.OlderThan, opts.Now)...)
 	}
+	if want[KindSimData] && runtime.GOOS == osDarwin {
+		out = append(out, findSimDataTargets(ctx, opts.Now)...)
+	}
 	if want[KindKache] {
 		if t, ok := findKacheTarget(); ok {
 			out = append(out, t)
@@ -84,7 +87,7 @@ func findGlobalXcodeDerivedIn(root string, busyFn func(string) []scan.Proc) []Ta
 		var wsBusy []scan.Proc
 		if ws := parsePlistWorkspacePath(filepath.Join(p, "info.plist")); ws != "" && busyFn != nil {
 			for _, proc := range busyFn(ws) {
-				if !editors[proc.Command] {
+				if buildsKind(KindXcode, proc.Command) {
 					wsBusy = append(wsBusy, proc)
 				}
 			}
@@ -144,27 +147,147 @@ type simDevicesResp struct {
 }
 
 type simDevice struct {
-	UDID        string `json:"udid"`
-	State       string `json:"state"`
-	IsAvailable bool   `json:"isAvailable"`
-	DataSize    int64  `json:"dataPathSize"`
+	UDID         string `json:"udid"`
+	Name         string `json:"name"`
+	State        string `json:"state"`
+	IsAvailable  bool   `json:"isAvailable"`
+	DataPath     string `json:"dataPath"`
+	DataSize     int64  `json:"dataPathSize"`
+	LastBootedAt string `json:"lastBootedAt"`
+	LastUsedAt   string `json:"lastUsedAt"`
+}
+
+// bootedReportKB is the data size above which a booted simulator, which is
+// never touched, is still listed so the user knows to shut it down.
+const bootedReportKB = 10 << 20
+
+// xcrunCmd runs Apple's xcrun with DEVELOPER_DIR and SDKROOT cleared. Inside
+// a Nix dev shell both point at a stub SDK and the xcrun on PATH has no
+// simctl, which would make simulator discovery silently find nothing.
+func xcrunCmd(ctx context.Context, args ...string) (*exec.Cmd, error) {
+	bin := "/usr/bin/xcrun"
+	if _, err := os.Stat(bin); err != nil {
+		if bin, err = exec.LookPath("xcrun"); err != nil {
+			return nil, err
+		}
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	env := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "DEVELOPER_DIR=") || strings.HasPrefix(kv, "SDKROOT=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = env
+	return cmd, nil
+}
+
+func xcrunOutput(ctx context.Context, args ...string) ([]byte, error) {
+	cmd, err := xcrunCmd(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	return cmd.Output()
+}
+
+func runXcrun(ctx context.Context, args ...string) error {
+	cmd, err := xcrunCmd(ctx, args...)
+	if err != nil {
+		return err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return cmdErr(err, stderr.Bytes())
+	}
+	return nil
 }
 
 func findSimulatorTargets(ctx context.Context, minAge time.Duration, now time.Time) []Target {
-	xcrun, err := exec.LookPath("xcrun")
+	rtOut, err := xcrunOutput(ctx, "simctl", "runtime", "list", "-j")
 	if err != nil {
 		return nil
 	}
-	rtOut, err := exec.CommandContext(ctx, xcrun, "simctl", "runtime", "list", "-j").Output()
-	if err != nil {
-		return nil
-	}
-	bootedOut, _ := exec.CommandContext(ctx, xcrun, "simctl", "list", "devices", "booted", "-j").Output()
-	unavailOut, _ := exec.CommandContext(ctx, xcrun, "simctl", "list", "devices", "unavailable", "-j").Output()
+	bootedOut, _ := xcrunOutput(ctx, "simctl", "list", "devices", "booted", "-j")
+	unavailOut, _ := xcrunOutput(ctx, "simctl", "list", "devices", "unavailable", "-j")
 
-	return selectSimulatorTargets(rtOut, bootedOut, unavailOut, minAge, now, func(ctx context.Context, args ...string) error {
-		return runCmd(ctx, xcrun, args...)
-	})
+	return selectSimulatorTargets(rtOut, bootedOut, unavailOut, minAge, now, runXcrun)
+}
+
+func findSimDataTargets(ctx context.Context, now time.Time) []Target {
+	out, err := xcrunOutput(ctx, "simctl", "list", "devices", "-j")
+	if err != nil {
+		return nil
+	}
+	return selectSimDataTargets(out, now, runXcrun)
+}
+
+// selectSimDataTargets returns one target per available, shut-down device
+// with data, erased with simctl erase; age and size limits are left to
+// Eligible. A booted device is never erased: above bootedReportKB it is
+// returned Blocked so the report can say how much it holds.
+func selectSimDataTargets(devicesJSON []byte, now time.Time, runSimctl func(ctx context.Context, args ...string) error) []Target {
+	var resp simDevicesResp
+	if json.Unmarshal(devicesJSON, &resp) != nil {
+		return nil
+	}
+	var out []Target
+	for rtID, devs := range resp.Devices {
+		for _, d := range devs {
+			kb := d.DataSize / 1024
+			if !d.IsAvailable || d.UDID == "" || kb == 0 {
+				continue
+			}
+			booted := d.State != "Shutdown"
+			if booted && kb < bootedReportKB {
+				continue
+			}
+			label := fmt.Sprintf("%s (%s) %s", d.Name, simRuntimeName(rtID), d.UDID)
+			last := parseSimTime(d.LastBootedAt)
+			if last.IsZero() {
+				last = parseSimTime(d.LastUsedAt)
+			}
+			if last.IsZero() && d.DataPath != "" {
+				if info, err := os.Stat(d.DataPath); err == nil {
+					last = info.ModTime()
+				}
+			}
+			udid := d.UDID
+			t := Target{
+				Kind:      KindSimData,
+				Scope:     ScopeSystem,
+				Dir:       label,
+				TargetDir: d.DataPath,
+				Label:     label,
+				SizeKB:    kb,
+				LastBuilt: last,
+				cleanFn: func(ctx context.Context, _ CleanOptions) (int64, error) {
+					return 0, runSimctl(ctx, "simctl", "erase", udid)
+				},
+			}
+			if booted {
+				t.Blocked = strings.ToLower(d.State) + "; shut down to reclaim"
+				t.cleanFn = nil
+			}
+			if !last.IsZero() {
+				t.AgeDays = max(0, int(now.Sub(last).Hours()/24))
+			}
+			out = append(out, t)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].SizeKB > out[j].SizeKB })
+	return out
+}
+
+// simRuntimeName turns com.apple.CoreSimulator.SimRuntime.iOS-18-2 into iOS 18.2.
+func simRuntimeName(id string) string {
+	name := id[strings.LastIndexByte(id, '.')+1:]
+	plat, ver, ok := strings.Cut(name, "-")
+	if !ok {
+		return name
+	}
+	return plat + " " + strings.ReplaceAll(ver, "-", ".")
 }
 
 func selectSimulatorTargets(

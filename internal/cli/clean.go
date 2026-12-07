@@ -60,12 +60,15 @@ DerivedData, JS/TS framework caches, Zig and Python caches) under the given
 paths (default: the configured roots) and frees them.
 
 Pass --all (-a) to also include global developer caches (kache, Go build cache,
-Homebrew cache, Nix dead store paths, superseded simulator runtimes, global
-Xcode DerivedData, and npm cache), or --system for global caches only. Use
---only and --skip to filter by kind.
+Homebrew cache, Nix dead store paths, superseded simulator runtimes, data of
+shut-down simulator devices, global Xcode DerivedData, and npm cache), or
+--system for global caches only. Use --only and --skip to filter by kind.
 
-A project or build directory with an active build, process, or file lock in it
-is skipped unless --force is given.`,
+A build directory is skipped unless --force is given while a process works
+inside it, a build tool works in its project or names it in its arguments,
+or cargo or SwiftPM holds its lock. Other processes in the project (shells,
+editors, agents) do not count. The npm cache is busy only during a package
+install. A booted simulator is never erased, even with --force.`,
 		Example: `  metla clean --dry-run
   metla clean --all --older-than 7d --dry-run
   metla clean --only cargo,swift,kache,go --yes
@@ -113,7 +116,7 @@ func (a *app) runClean(cmd *cobra.Command, args []string, f *cleanFlags) error {
 	minSizeKB := int64(minSizeMB) * 1024
 	var targets []clean.Target
 	for _, t := range clean.Find(ctx, findOpts) {
-		if !t.Eligible(minSizeKB, minAge, findOpts.Now) {
+		if t.Blocked == "" && !t.Eligible(minSizeKB, minAge, findOpts.Now) {
 			continue
 		}
 		targets = append(targets, t)
@@ -175,16 +178,18 @@ func (a *app) buildCleanOptions(cmd *cobra.Command, args []string, f *cleanFlags
 		depth = f.depth
 	}
 	includeSys := f.all || (a.cfg.Clean.System && len(args) == 0 && len(f.only) == 0)
+	busyFn, installs := a.cleanBusy()
 	findOpts := clean.FindOptions{
-		MaxDepth:   depth,
-		Skip:       a.cfg.Skip,
-		Kinds:      onlyKinds,
-		SkipKinds:  skipKinds,
-		IncludeSys: includeSys,
-		OnlySys:    f.system,
-		OlderThan:  minAge,
-		Busy:       a.cleanBusyFn(),
-		Now:        time.Now(),
+		MaxDepth:        depth,
+		Skip:            a.cfg.Skip,
+		Kinds:           onlyKinds,
+		SkipKinds:       skipKinds,
+		IncludeSys:      includeSys,
+		OnlySys:         f.system,
+		OlderThan:       minAge,
+		Busy:            busyFn,
+		PackageInstalls: installs,
+		Now:             time.Now(),
 	}
 	if needsProjectDiscovery(findOpts) {
 		roots := a.roots(args)
@@ -221,11 +226,14 @@ func (a *app) finishClean(results []cleanResult, dryRun, asJSON bool, p *progres
 	return nil
 }
 
-func (a *app) cleanBusyFn() func(string) []scan.Proc {
+// cleanBusy returns the busy probes for artifact cleaning from one process
+// table snapshot: who is using a path, and which package installs run.
+func (a *app) cleanBusy() (func(string) []scan.Proc, func() []scan.Proc) {
 	if a.busyFn != nil {
-		return a.busyFn
+		return a.busyFn, nil
 	}
-	return busy.Snapshot().Using
+	t := busy.Snapshot()
+	return t.Using, t.PackageInstalls
 }
 
 func parseCleanKinds(flagVals, cfgVals []string) (map[clean.Kind]bool, error) {
@@ -300,6 +308,9 @@ func executeClean(
 func cleanOne(ctx context.Context, t clean.Target, minAge time.Duration, dryRun, force bool) cleanResult {
 	r := cleanResult{Target: t, Status: statusCleaned}
 	switch {
+	case t.Blocked != "":
+		r.Status = statusSkipped
+		r.Error = t.Blocked
 	case len(t.Busy) > 0 && !force:
 		r.Status = statusSkipped
 		r.Error = busyReason(t.Busy[0]) + "; pass --force"
@@ -340,7 +351,7 @@ func cleanLine(st style.Styles, r cleanResult) string {
 }
 
 func displayTarget(t clean.Target) string {
-	if t.Kind == clean.KindSimulator {
+	if t.Kind == clean.KindSimulator || t.Kind == clean.KindSimData {
 		return t.Dir
 	}
 	if t.TargetDir != "" && t.TargetDir != t.Dir {
@@ -405,7 +416,7 @@ func (a *app) confirmClean(ts []clean.Target, force bool) error {
 	var n int
 	var kb int64
 	for _, t := range ts {
-		if len(t.Busy) == 0 || force {
+		if t.Blocked == "" && (len(t.Busy) == 0 || force) {
 			n++
 			kb += t.SizeKB
 		}
@@ -428,7 +439,7 @@ func (a *app) printClean(results []cleanResult) {
 			age = style.Age(r.AgeDays) + " ago"
 		}
 		note := r.Error
-		if note == "" && r.Label != "" && r.Kind != clean.KindSimulator {
+		if note == "" && r.Label != "" && r.Kind != clean.KindSimulator && r.Kind != clean.KindSimData {
 			note = r.Label
 		}
 		rows = append(rows, []string{r.Status, string(r.Kind), humanKB(r.SizeKB), age, displayTarget(r.Target), st.Muted.Render(note)})

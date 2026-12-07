@@ -7,46 +7,51 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/nklmilojevic/metla/internal/clean"
 	"github.com/nklmilojevic/metla/internal/config"
 	"github.com/nklmilojevic/metla/internal/gh"
 	"github.com/nklmilojevic/metla/internal/remove"
+	"github.com/nklmilojevic/metla/internal/style"
 	"github.com/nklmilojevic/metla/internal/sweep"
 )
 
 func newSweepCmd(a *app) *cobra.Command {
-	var dryRun, yes, asJSON, forceSystem, removeSafe bool
+	var dryRun, yes, asJSON, forceSystem, removeSafe, ifNeeded bool
 	var artifactAge string
-	var lowDiskGB int
+	var lowDiskGB, targetFreeGB int
 	cmd := &cobra.Command{
 		Use:   "sweep [path...]",
 		Short: "Run one safe housekeeping pass (for periodic launchd/systemd schedules)",
-		Long: `sweep runs a single unattended housekeeping pass designed for hourly
-launchd or systemd timers:
+		Long: `sweep runs a single unattended housekeeping pass designed for launchd or
+systemd timers:
 
-  1. Acquires a non-blocking lock so overlapping runs exit cleanly.
-  2. Checks available disk space; below sweep.low_disk_gb (default 40 GB),
-     enters disk-pressure mode with shorter idle ages and no system cooldown.
-  3. Prunes stale git worktree records (and optionally removes old safe
+  1. With --if-needed, exits at once unless free space is below
+     sweep.low_disk_gb or the last full sweep is older than
+     sweep.full_interval (default 1h). The check is one statfs and one
+     state-file read, so a timer can run it every few minutes.
+  2. Acquires a non-blocking lock so overlapping runs exit cleanly.
+  3. Picks the artifact idle age from free space: sweep.artifact_age
+     (default 24h) at or above sweep.relaxed_free_gb (default 120 GB),
+     sliding linearly down to sweep.pressure_artifact_age (default 1h) at
+     sweep.low_disk_gb (default 40 GB).
+  4. Below sweep.low_disk_gb, enters disk-pressure mode: no system cooldown,
+     and cleaning works toward sweep.target_free_gb (default 80 GB), largest
+     first, escalating from pressure_artifact_age to 10 minutes to any idle
+     artifact, and stopping once the target is reached.
+  5. Prunes stale git worktree records (and optionally removes old safe
      worktrees when sweep.remove_safe is enabled or --worktrees is passed).
-  4. Cleans idle project build artifacts (Cargo, Swift, Xcode, Node, Zig,
+  6. Cleans idle project build artifacts (Cargo, Swift, Xcode, Node, Zig,
      Python) and, on cooldown or disk pressure, global developer caches
-     (kache, Go, Homebrew, Nix, superseded simulators, Xcode DerivedData, npm).
+     (kache, Go, Homebrew, Nix, superseded simulators, shut-down simulator
+     device data, Xcode DerivedData, npm).
 
-Active builds, locked directories, and in-use workspaces are always skipped.`,
+Active builds, locked build directories, and booted simulators are always
+skipped.`,
 		Example: `  metla sweep --dry-run
-  metla sweep --yes
+  metla sweep --yes --if-needed
+  metla sweep --dry-run --low-disk-gb 1000 --target-free-gb 1000
   metla sweep --force-system --dry-run`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if !dryRun && !yes {
-				if !a.tty(a.stderr) || a.stdin == nil {
-					return refusedErr("not a terminal; pass --yes to sweep without confirmation, or --dry-run")
-				}
-				say(a.stderr, "Run housekeeping sweep now? [y/N] ")
-				if err := a.readYes(); err != nil {
-					return err
-				}
-			}
-
 			stateDir, err := config.StateDir()
 			if err != nil {
 				return err
@@ -57,16 +62,35 @@ Active builds, locked directories, and in-use workspaces are always skipped.`,
 				StateDir:    stateDir,
 				DryRun:      dryRun,
 				ForceSystem: forceSystem,
-				Busy:        a.cleanBusyFn(),
-			}
-			if cmd.Flags().Changed("worktrees") {
-				opts.RemoveSafe = &removeSafe
 			}
 			if cmd.Flags().Changed("low-disk-gb") {
 				if lowDiskGB < 0 {
 					return usageErr("--low-disk-gb must not be negative")
 				}
 				opts.LowDiskGB = &lowDiskGB
+			}
+			if ifNeeded && !sweep.NeedsRun(opts) {
+				return nil
+			}
+			if !dryRun && !yes {
+				if !a.tty(a.stderr) || a.stdin == nil {
+					return refusedErr("not a terminal; pass --yes to sweep without confirmation, or --dry-run")
+				}
+				say(a.stderr, "Run housekeeping sweep now? [y/N] ")
+				if err := a.readYes(); err != nil {
+					return err
+				}
+			}
+
+			opts.Busy, opts.PackageInstalls = a.cleanBusy()
+			if cmd.Flags().Changed("worktrees") {
+				opts.RemoveSafe = &removeSafe
+			}
+			if cmd.Flags().Changed("target-free-gb") {
+				if targetFreeGB < 0 {
+					return usageErr("--target-free-gb must not be negative")
+				}
+				opts.TargetFreeGB = &targetFreeGB
 			}
 			if artifactAge != "" {
 				d, err := parseAge(artifactAge)
@@ -107,9 +131,12 @@ Active builds, locked directories, and in-use workspaces are always skipped.`,
 	fl.BoolVar(&removeSafe, "worktrees", false, "also remove old safe worktrees (overrides sweep.remove_safe)")
 	fl.StringVar(&artifactAge, "artifact-age", "", "override minimum idle age for project build artifacts, e.g. 2h or 24h")
 	fl.IntVar(&lowDiskGB, "low-disk-gb", 0, "override disk-pressure threshold in GB (default from config, 40)")
+	fl.IntVar(&targetFreeGB, "target-free-gb", 0, "free-space goal of disk-pressure mode in GB, 0 disables (default from config, 80)")
+	fl.BoolVar(&ifNeeded, "if-needed", false, "exit quietly unless disk space is low or the last full sweep is older than sweep.full_interval")
 	cmd.ValidArgsFunction = completeDirs
 	_ = cmd.RegisterFlagCompletionFunc("artifact-age", completeAges)
 	_ = cmd.RegisterFlagCompletionFunc("low-disk-gb", noFiles)
+	_ = cmd.RegisterFlagCompletionFunc("target-free-gb", noFiles)
 	return cmd
 }
 
@@ -154,10 +181,19 @@ func (a *app) printSweep(rep sweep.Report) {
 		}
 	}
 
-	sayf(a.stdout, "%s sweep (%s): pruned=%d removed=%d cleaned=%d skipped=%d failed=%d freed~%s%s in %dms\n",
-		ts, mode, pruned, removed, cleaned, skipped, failed, humanKB(rep.FreedKB), diskNote, rep.DurationMs)
+	sayf(a.stdout, "%s sweep (%s): age=%s pruned=%d removed=%d cleaned=%d skipped=%d failed=%d freed~%s%s in %dms\n",
+		ts, mode, rep.ArtifactAge, pruned, removed, cleaned, skipped, failed, humanKB(rep.FreedKB), diskNote, rep.DurationMs)
 	if rep.SystemSkipped != "" {
 		sayf(a.stdout, "  system caches: skipped (%s)\n", rep.SystemSkipped)
+	}
+	if cleaned == 0 && removed == 0 {
+		sayf(a.stdout, "  nothing cleaned: %d %s (%s) idle less than %s, %d %s (%s) busy\n",
+			rep.Young.Count, style.Plural(rep.Young.Count, "artifact", "artifacts"), humanKB(rep.Young.SizeKB), rep.ArtifactAge,
+			rep.Busy.Count, style.Plural(rep.Busy.Count, "artifact", "artifacts"), humanKB(rep.Busy.SizeKB))
+	}
+	if rep.TargetMissed {
+		sayf(a.stdout, "  free-space target not met: %s free, target %s, %s left untouched because it was busy\n",
+			humanBytes(rep.FreeAfterBytes), humanBytes(rep.TargetFreeBytes), humanKB(rep.Busy.SizeKB))
 	}
 	for _, c := range rep.Cleaned {
 		note := ""
@@ -168,7 +204,11 @@ func (a *app) printSweep(rep sweep.Report) {
 		if kb == 0 {
 			kb = c.SizeKB
 		}
-		sayf(a.stdout, "  %-11s %-13s %6s  %s%s\n", c.Status, string(c.Kind), humanKB(kb), tilde(c.TargetDir), note)
+		target := tilde(c.TargetDir)
+		if c.Kind == clean.KindSimulator || c.Kind == clean.KindSimData {
+			target = c.Dir
+		}
+		sayf(a.stdout, "  %-11s %-14s %6s  %s%s\n", c.Status, string(c.Kind), humanKB(kb), target, note)
 	}
 	for _, e := range rep.Errors {
 		sayf(a.stderr, "  error: %s\n", strings.TrimSpace(e))

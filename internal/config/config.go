@@ -28,6 +28,9 @@ const (
 	DefaultCleanMinSizeMB      = 1
 	DefaultSweepMinSizeMB      = 50
 	DefaultSweepLowDiskGB      = 40
+	DefaultSweepRelaxedFreeGB  = 120
+	DefaultSweepTargetFreeGB   = 80
+	DefaultSweepFullInterval   = "1h"
 	DefaultSweepWorktreeAge    = "7d"
 	DefaultSweepArtifactAge    = "24h"
 	DefaultSweepSystemCooldown = "24h"
@@ -60,8 +63,19 @@ type SweepConfig struct {
 	DeleteBranch bool `toml:"delete_branch"`
 	// WorktreeAge is the minimum idle age before RemoveSafe deletes a worktree.
 	WorktreeAge string `toml:"worktree_age"`
-	// ArtifactAge is the minimum idle age for project build artifacts under normal disk space.
+	// ArtifactAge is the minimum idle age for project build artifacts when at
+	// least RelaxedFreeGB is free.
 	ArtifactAge string `toml:"artifact_age"`
+	// RelaxedFreeGB is the free space at and above which ArtifactAge applies.
+	// Between LowDiskGB and here the age slides linearly down to
+	// PressureArtifactAge.
+	RelaxedFreeGB *int `toml:"relaxed_free_gb"`
+	// TargetFreeGB is the free space disk-pressure mode cleans toward,
+	// escalating to younger artifacts until it is reached. 0 disables it.
+	TargetFreeGB *int `toml:"target_free_gb"`
+	// FullInterval is how often `sweep --if-needed` runs a full sweep while
+	// free space stays above LowDiskGB.
+	FullInterval string `toml:"full_interval"`
 	// MinSizeMB skips build artifacts and caches smaller than this many MB during sweep.
 	MinSizeMB *int `toml:"min_size_mb"`
 	// System includes global developer caches during sweep. Default: true.
@@ -251,6 +265,13 @@ func (sc *SweepConfig) fill() error {
 	if *sc.LowDiskGB < 0 {
 		return fmt.Errorf("sweep.low_disk_gb must not be negative, got %d", *sc.LowDiskGB)
 	}
+	if err := fillGB(&sc.RelaxedFreeGB, DefaultSweepRelaxedFreeGB, "sweep.relaxed_free_gb"); err != nil {
+		return err
+	}
+	if err := fillGB(&sc.TargetFreeGB, DefaultSweepTargetFreeGB, "sweep.target_free_gb"); err != nil {
+		return err
+	}
+	fillDefault(&sc.FullInterval, DefaultSweepFullInterval)
 	fillDefault(&sc.WorktreeAge, DefaultSweepWorktreeAge)
 	fillDefault(&sc.ArtifactAge, DefaultSweepArtifactAge)
 	fillDefault(&sc.SystemCooldown, DefaultSweepSystemCooldown)
@@ -264,10 +285,21 @@ func (sc *SweepConfig) fill() error {
 		"sweep.system_age":            sc.SystemAge,
 		"sweep.pressure_artifact_age": sc.PressureArtifactAge,
 		"sweep.pressure_system_age":   sc.PressureSystemAge,
+		"sweep.full_interval":         sc.FullInterval,
 	} {
 		if _, err := ParseAge(raw); err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
+	}
+	return nil
+}
+
+func fillGB(dst **int, def int, name string) error {
+	if *dst == nil {
+		*dst = &def
+	}
+	if **dst < 0 {
+		return fmt.Errorf("%s must not be negative, got %d", name, **dst)
 	}
 	return nil
 }

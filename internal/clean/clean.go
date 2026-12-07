@@ -38,22 +38,17 @@ func Find(ctx context.Context, opts FindOptions) []Target {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			t := c
-			// Some system targets (simulator, nix) already compute SizeKB and
-			// LastBuilt during discovery.
-			if t.SizeKB == 0 && t.Kind != KindSimulator && t.Kind != KindNix {
-				t.SizeKB = sizeKB(ctx, t.TargetDir)
-			}
-			if t.LastBuilt.IsZero() && t.Kind != KindSimulator && t.Kind != KindNix {
-				t.LastBuilt = lastBuilt(t.TargetDir)
+			if !premeasured(t.Kind) {
+				if t.SizeKB == 0 {
+					t.SizeKB = sizeKB(ctx, t.TargetDir)
+				}
+				if t.LastBuilt.IsZero() {
+					t.LastBuilt = lastBuilt(t.TargetDir)
+				}
+				t.Busy = append(t.Busy, checkTargetBusy(t, opts.Busy, opts.PackageInstalls)...)
 			}
 			if !t.LastBuilt.IsZero() {
 				t.AgeDays = max(0, int(now.Sub(t.LastBuilt).Hours()/24))
-			}
-			if t.Kind != KindSimulator && t.Kind != KindNix {
-				busyProcs := checkTargetBusy(t, opts.Busy)
-				if len(busyProcs) > 0 {
-					t.Busy = append(t.Busy, busyProcs...)
-				}
 			}
 			out[i] = t
 		})

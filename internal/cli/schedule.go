@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"fmt"
 	"runtime"
 	"time"
 
@@ -8,6 +9,7 @@ import (
 
 	"github.com/nklmilojevic/metla/internal/config"
 	"github.com/nklmilojevic/metla/internal/schedule"
+	"github.com/nklmilojevic/metla/internal/style"
 )
 
 const osDarwin = "darwin"
@@ -17,8 +19,10 @@ func newScheduleCmd(a *app) *cobra.Command {
 		Use:   "schedule",
 		Short: "Manage periodic background sweeps (launchd on macOS, systemd on Linux)",
 		Long: `schedule installs, removes, prints, or inspects a periodic OS job that runs
-` + "`metla sweep --yes`" + ` at low CPU and I/O priority (launchd LaunchAgent on
-macOS, systemd user timer on Linux).
+` + "`metla sweep --yes --if-needed`" + ` at low CPU and I/O priority (launchd
+LaunchAgent on macOS, systemd user timer on Linux). The default interval is 5
+minutes; each run only checks free space and exits unless the disk is low or
+the last full sweep is older than sweep.full_interval (default 1h).
 
 If you manage metla with Home Manager, set ` + "`programs.metla.schedule.enable = true`" + `
 in your Nix configuration instead of using ` + "`schedule install`" + `.`,
@@ -59,7 +63,7 @@ func newSchedulePrintCmd(a *app) *cobra.Command {
 		},
 	}
 	fl := cmd.Flags()
-	fl.StringVar(&every, "every", "1h", "interval between sweeps (minimum 5m, e.g. 1h, 6h, 1d)")
+	fl.StringVar(&every, "every", "5m", "interval between free-space checks (minimum 5m, e.g. 5m, 15m, 1h)")
 	fl.BoolVar(&runAtLoad, "run-at-load", false, "run immediately when the launchd agent loads")
 	fl.StringArrayVar(&extraArgs, "arg", nil, "extra argument passed to `metla sweep` (repeatable)")
 	return cmd
@@ -99,7 +103,7 @@ func newScheduleInstallCmd(a *app) *cobra.Command {
 		},
 	}
 	fl := cmd.Flags()
-	fl.StringVar(&every, "every", "1h", "interval between sweeps (minimum 5m, e.g. 1h, 6h, 1d)")
+	fl.StringVar(&every, "every", "5m", "interval between free-space checks (minimum 5m, e.g. 5m, 15m, 1h)")
 	fl.BoolVar(&runAtLoad, "run-at-load", false, "run immediately when the launchd agent loads")
 	fl.StringArrayVar(&extraArgs, "arg", nil, "extra argument passed to `metla sweep` (repeatable)")
 	fl.BoolVarP(&dryRun, "dry-run", "n", false, "print the generated schedule without installing")
@@ -160,11 +164,32 @@ func newScheduleStatusCmd(a *app) *cobra.Command {
 				sayf(a.stdout, "log:       %s\n", tilde(info.LogPath))
 			}
 			ls := info.LastSweep
-			if !ls.LastRun.IsZero() {
-				sayf(a.stdout, "last run:  %s (pruned=%d removed=%d cleaned=%d freed~%s)\n",
-					ls.LastRun.Format(time.RFC3339), ls.LastPruned, ls.LastRemoved, ls.LastCleaned, humanKB(ls.LastFreedKB))
-			} else {
+			if ls.LastRun.IsZero() {
 				sayln(a.stdout, "last run:  never")
+				return nil
+			}
+			sayf(a.stdout, "last run:  %s (pruned=%d removed=%d cleaned=%d freed~%s)\n",
+				ls.LastRun.Format(time.RFC3339), ls.LastPruned, ls.LastRemoved, ls.LastCleaned, humanKB(ls.LastFreedKB))
+			if len(ls.History) == 0 {
+				sayln(a.stdout, "history:   none recorded yet (kept from the next full sweep on)")
+				return nil
+			}
+			if ls.LastCleanRun.IsZero() {
+				sayln(a.stdout, "cleaned:   nothing since history began")
+			} else {
+				sayf(a.stdout, "cleaned:   %s (%d targets, freed~%s)\n",
+					ls.LastCleanRun.Format(time.RFC3339), ls.LastCleanCount, humanKB(ls.LastCleanFreedKB))
+			}
+			r := info.Last24h
+			sayf(a.stdout, "last 24h:  %d full %s, %d cleaned something, freed~%s\n",
+				r.Runs, style.Plural(r.Runs, "run", "runs"), r.CleanedRuns, humanKB(r.FreedKB))
+			if !ls.LastPressureRun.IsZero() {
+				result := "met its free-space target"
+				if ls.LastPressureMissed {
+					result = fmt.Sprintf("missed its free-space target (%s free, target %s)",
+						humanBytes(ls.LastPressureFreeAfter), humanBytes(ls.LastPressureTarget))
+				}
+				sayf(a.stdout, "pressure:  last run %s %s\n", ls.LastPressureRun.Format(time.RFC3339), result)
 			}
 			return nil
 		},
